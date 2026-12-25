@@ -2,6 +2,7 @@
   "name": "grafana-whatsapp-bot",
   "version": "2.0.0",
   "private": true,
+  "license": "MIT",
   "description": "WhatsApp delivery service for the Grafana alert bridge",
   "main": "index.js",
   "engines": {

@@ -288,3 +288,7 @@ Not tested: QR pairing, reconnects and real delivery through WhatsApp, the AppAr
 - Both services bind to `127.0.0.1` by default instead of all interfaces. `/send` requires `BOT_API_TOKEN`, accepts only JSON (`{"message": "..."}`) and sends only to the configured recipients. `/test` requires the token.
 - Chromium's sandbox is on unless `CHROMIUM_NO_SANDBOX=true`; on Ubuntu 23.10 and later it needs the AppArmor profile described above. The browser path is no longer hard-coded; `CHROMIUM_PATH` selects another browser.
 - The session format is unchanged (`LocalAuth`, client ID `grafana-bot`). To keep an existing pairing under the systemd units, move the old `.wwebjs_auth/` directory into `/var/lib/grafana-whatsapp/` and make `grafana-wa` its owner. If WhatsApp asks for a QR code anyway, pair again.
+
+## License
+
+[MIT](LICENSE)
