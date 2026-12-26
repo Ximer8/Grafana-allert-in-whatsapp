@@ -1,4 +1,4 @@
-# Grafana alerts in WhatsApp
+# Grafana alerts to WhatsApp
 
 Forwards Grafana alert notifications to a WhatsApp chat or group. A Python webhook receiver turns Grafana's JSON payload into a readable message, and a small Node.js service delivers it through a linked WhatsApp Web session.
 
@@ -113,8 +113,8 @@ Both variants of the profile compile with `apparmor_parser` 5.0. Loading them an
 ## Quick start (local)
 
 ```bash
-git clone https://github.com/Ximer8/Grafana-allert-in-whatsapp.git
-cd Grafana-allert-in-whatsapp
+git clone https://github.com/Ximer8/grafana-alerts-to-whatsapp.git
+cd grafana-alerts-to-whatsapp
 
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
@@ -208,7 +208,7 @@ The units in [`deploy/systemd/`](deploy/systemd/) run both services as the unpri
 
 ```bash
 sudo useradd --system --user-group --home-dir /var/lib/grafana-whatsapp --shell /usr/sbin/nologin grafana-wa
-sudo git clone https://github.com/Ximer8/Grafana-allert-in-whatsapp.git /opt/grafana-whatsapp
+sudo git clone https://github.com/Ximer8/grafana-alerts-to-whatsapp.git /opt/grafana-whatsapp
 cd /opt/grafana-whatsapp
 sudo python3 -m venv .venv
 sudo .venv/bin/pip install -r requirements.txt
