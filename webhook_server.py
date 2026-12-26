@@ -1,44 +1,32 @@
 #!/usr/bin/env python3
-"""
-Grafana → WhatsApp Alert Bridge
-Приймає webhook від Grafana на порті 5000 і пересилає в WhatsApp-бот на порті 5055.
-Підтримує: Unified Alerting (нові версії), Legacy alerting, і будь-який невідомий формат.
+"""Grafana -> WhatsApp alert bridge: webhook receiver.
+
+Accepts Grafana alert notifications on POST /grafana-webhook, formats them as a
+text message and forwards the message to the WhatsApp bot (index.js) on POST /send.
+Grafana unified alerting payloads, legacy alerting payloads and, as a fallback,
+any other JSON or text body are accepted.
 """
 
+from __future__ import annotations
+
+import hmac
 import json
 import logging
 import os
-import traceback
-from datetime import datetime
-from flask import Flask, request, jsonify
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Mapping
+
 import requests
+from flask import Flask, jsonify, request
 
-# Load .env if present
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
+log = logging.getLogger("grafana_webhook")
 
-# ─── CONFIG ──────────────────────────────────────────────────────────────────
-WHATSAPP_BOT_URL = os.getenv("WHATSAPP_BOT_URL", "http://localhost:5055/send")
-TARGET_PHONE     = os.getenv("TARGET_PHONE", "")          # напр. 380XXXXXXXXX
-SECRET_TOKEN     = os.getenv("SECRET_TOKEN", "")           # залиш порожнім — без перевірки
-# Якщо SECRET_TOKEN порожній — перевірка токена вимкнена (зручно для prod без токенів)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler("alerts.log", encoding="utf-8"),
-    ],
-)
-log = logging.getLogger(__name__)
-
-app = Flask(__name__)
-
-# ─── HELPERS ─────────────────────────────────────────────────────────────────
+MAX_ALERTS_PER_MESSAGE = 10
+MAX_RAW_CHARS = 3000
+MIN_TOKEN_LENGTH = 16
+MAX_REQUEST_BYTES = 1024 * 1024
 
 STATUS_EMOJI = {
     "firing":   "🔴",
@@ -61,54 +49,149 @@ SEVERITY_EMOJI = {
 }
 
 
-def _ts(iso: str) -> str:
-    """Converts ISO timestamp to readable format, skips zero-time."""
-    if not iso or iso.startswith("0001"):
+# ─── CONFIGURATION ───────────────────────────────────────────────────────────
+
+class ConfigError(ValueError):
+    """The environment does not contain a usable configuration."""
+
+
+def _check_token(name: str, value: str) -> None:
+    if not value:
+        raise ConfigError(f"{name} is not set (generate one with: openssl rand -hex 32)")
+    if any(ch.isspace() for ch in value) or value.startswith("#"):
+        raise ConfigError(
+            f"{name} contains whitespace or starts with '#'; "
+            "remove inline comments from the environment file"
+        )
+    if len(value) < MIN_TOKEN_LENGTH:
+        raise ConfigError(f"{name} must be at least {MIN_TOKEN_LENGTH} characters long")
+
+
+@dataclass(frozen=True)
+class Settings:
+    secret_token: str
+    bot_api_token: str
+    bot_url: str = "http://127.0.0.1:5055/send"
+    host: str = "127.0.0.1"
+    port: int = 5000
+    bot_timeout: float = 10.0
+    log_file: str = ""
+    log_level: str = "INFO"
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "Settings":
+        env = os.environ if env is None else env
+
+        def get(name: str, default: str = "") -> str:
+            return (env.get(name) or "").strip() or default
+
+        secret_token = get("SECRET_TOKEN")
+        bot_api_token = get("BOT_API_TOKEN")
+        _check_token("SECRET_TOKEN", secret_token)
+        _check_token("BOT_API_TOKEN", bot_api_token)
+
+        port_text = get("FLASK_PORT", "5000")
+        if not port_text.isdigit() or not 0 < int(port_text) < 65536:
+            raise ConfigError(f"FLASK_PORT must be a port number, got {port_text!r}")
+
+        bot_url = get("WHATSAPP_BOT_URL", cls.bot_url)
+        if not bot_url.startswith(("http://", "https://")):
+            raise ConfigError(f"WHATSAPP_BOT_URL must be an http(s) URL, got {bot_url!r}")
+
+        log_level = get("LOG_LEVEL", cls.log_level).upper()
+        if log_level not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
+            raise ConfigError(f"LOG_LEVEL must be DEBUG, INFO, WARNING or ERROR, got {log_level!r}")
+
+        return cls(
+            secret_token=secret_token,
+            bot_api_token=bot_api_token,
+            bot_url=bot_url,
+            host=get("FLASK_HOST", cls.host),
+            port=int(port_text),
+            log_file=get("LOG_FILE"),
+            log_level=log_level,
+        )
+
+
+def configure_logging(log_file: str = "", level: str = "INFO") -> None:
+    """Log to stderr (the journal under systemd) and optionally to a file. Idempotent."""
+    log.setLevel(level)
+    if log.handlers:
+        return
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if log_file:
+        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
+    for handler in handlers:
+        handler.setFormatter(formatter)
+        log.addHandler(handler)
+
+
+# ─── FORMATTING ──────────────────────────────────────────────────────────────
+
+_EXTRA_FRACTION = re.compile(r"(\.\d{6})\d+")
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _ts(value: Any) -> str:
+    """Render an RFC 3339 timestamp in UTC; Grafana's zero time ("0001-...") becomes ""."""
+    if not isinstance(value, str) or not value.strip() or value.startswith("0001-"):
         return ""
-    return iso[:19].replace("T", " ")
+    text = _EXTRA_FRACTION.sub(r"\1", value.strip())
+    if text[-1] in "Zz":
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return value[:40]
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def _text(value: Any, default: str = "") -> str:
+    return default if value is None else str(value)
+
+
+def _link(value: Any) -> str:
+    return value if isinstance(value, str) and value.startswith(("http://", "https://")) else ""
 
 
 def format_unified_alert(payload: dict) -> str:
-    """
-    Grafana Unified Alerting format (Grafana 8+).
-    Payload contains: title, status, orgId, alerts[], externalURL, etc.
-    """
-    title      = payload.get("title", "Grafana Alert")
-    status     = payload.get("status", "unknown").lower()
-    ext_url    = payload.get("externalURL", "")
-    group_key  = payload.get("groupKey", "")
-    now_str    = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-    s_e        = STATUS_EMOJI.get(status, "❓")
-    alerts     = payload.get("alerts", [])
+    """Grafana unified alerting (Grafana 8+): title, status, alerts[], externalURL, ..."""
+    title     = _text(payload.get("title"), "Grafana Alert")
+    status    = _text(payload.get("status"), "unknown").lower()
+    group_key = _text(payload.get("groupKey"))
+    alerts    = [a for a in payload.get("alerts") or [] if isinstance(a, dict)]
 
     lines = [
-        f"{s_e} *GRAFANA ALERT*",
+        f"{STATUS_EMOJI.get(status, '❓')} *GRAFANA ALERT*",
         f"📋 *{title}*",
-        f"🕒 {now_str}",
-        f"📊 Стан: `{status.upper()}`",
+        f"📊 Status: `{status.upper()}`",
+        f"🕒 Received: {_utc_now()}",
     ]
-
     if group_key:
         lines.append(f"🔑 Group: `{group_key}`")
 
-    for i, alert in enumerate(alerts, 1):
-        a_status  = alert.get("status", "unknown").lower()
-        labels    = alert.get("labels", {})
-        annots    = alert.get("annotations", {})
-        a_name    = labels.get("alertname", f"Alert #{i}")
-        severity  = labels.get("severity", "")
-        summary   = annots.get("summary", "")
-        desc      = annots.get("description", annots.get("message", ""))
-        starts_at = _ts(alert.get("startsAt", ""))
-        ends_at   = _ts(alert.get("endsAt", ""))
-        panel_url = alert.get("panelURL", alert.get("generatorURL", ""))
+    for i, alert in enumerate(alerts[:MAX_ALERTS_PER_MESSAGE], 1):
+        a_status  = _text(alert.get("status"), "unknown").lower()
+        labels    = alert.get("labels") or {}
+        annots    = alert.get("annotations") or {}
+        a_name    = _text(labels.get("alertname"), f"Alert #{i}")
+        severity  = _text(labels.get("severity"))
+        summary   = _text(annots.get("summary"))
+        desc      = _text(annots.get("description") or annots.get("message"))
+        starts_at = _ts(alert.get("startsAt"))
+        ends_at   = _ts(alert.get("endsAt"))
+        link      = (_link(alert.get("panelURL")) or _link(alert.get("dashboardURL"))
+                     or _link(alert.get("generatorURL")))
 
-        s_e2  = STATUS_EMOJI.get(a_status, "❓")
-        sev_e = SEVERITY_EMOJI.get(severity.lower(), "")
-
-        lines.append(f"\n{'─'*28}")
-        lines.append(f"{s_e2} {sev_e} *{a_name}*")
-
+        lines.append(f"\n{'─' * 28}")
+        lines.append(f"{STATUS_EMOJI.get(a_status, '❓')} "
+                     f"{SEVERITY_EMOJI.get(severity.lower(), '')} *{a_name}*")
         if severity:
             lines.append(f"   Severity: `{severity.upper()}`")
         if summary:
@@ -116,220 +199,218 @@ def format_unified_alert(payload: dict) -> str:
         if desc:
             lines.append(f"   {desc}")
 
-        # Extra labels (skip common ones already shown)
-        skip = {"alertname", "severity", "__name__"}
-        extra = {k: v for k, v in labels.items() if k not in skip}
+        extra = {k: v for k, v in labels.items()
+                 if k not in {"alertname", "severity"} and not str(k).startswith("__")}
         if extra:
-            label_str = ", ".join(f"{k}={v}" for k, v in list(extra.items())[:6])
-            lines.append(f"   🏷 {label_str}")
-
+            lines.append("   🏷 " + ", ".join(f"{k}={v}" for k, v in list(extra.items())[:6]))
         if starts_at:
-            lines.append(f"   ⏱ Початок: {starts_at}")
+            lines.append(f"   ⏱ Started: {starts_at}")
         if ends_at:
-            lines.append(f"   ⏹ Кінець:  {ends_at}")
-        if panel_url and panel_url.startswith("http"):
-            lines.append(f"   🔗 {panel_url}")
+            lines.append(f"   ⏹ Ended:   {ends_at}")
+        if link:
+            lines.append(f"   🔗 {link}")
 
-    if ext_url and ext_url.startswith("http"):
+    hidden = len(alerts) - MAX_ALERTS_PER_MESSAGE
+    if hidden > 0:
+        lines.append(f"\n… and {hidden} more alert(s) in this notification")
+
+    ext_url = _link(payload.get("externalURL"))
+    if ext_url:
         lines.append(f"\n🌐 Grafana: {ext_url}")
 
     return "\n".join(lines)
 
 
 def format_legacy_alert(payload: dict) -> str:
-    """
-    Grafana Legacy alerting format (pre-Grafana 8 or old notification channels).
-    Fields: title, state, message, ruleUrl, evalMatches[], imageUrl
-    """
-    title    = payload.get("title", "Grafana Alert")
-    state    = payload.get("state", "unknown").lower()
-    message  = payload.get("message", "")
-    rule_url = payload.get("ruleUrl", "")
-    now_str  = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-    s_e      = STATUS_EMOJI.get(state, "❓")
+    """Grafana legacy alerting (before Grafana 11): title, state, message, ruleUrl, evalMatches[]."""
+    title    = _text(payload.get("title"), "Grafana Alert")
+    state    = _text(payload.get("state"), "unknown").lower()
+    message  = _text(payload.get("message"))
+    rule_url = _link(payload.get("ruleUrl"))
 
     lines = [
-        f"{s_e} *GRAFANA ALERT (Legacy)*",
+        f"{STATUS_EMOJI.get(state, '❓')} *GRAFANA ALERT (legacy)*",
         f"📋 *{title}*",
-        f"🕒 {now_str}",
-        f"📊 Стан: `{state.upper()}`",
+        f"📊 State: `{state.upper()}`",
+        f"🕒 Received: {_utc_now()}",
     ]
-
     if message:
         lines.append(f"\n📝 {message}")
 
-    eval_matches = payload.get("evalMatches", [])
-    if eval_matches:
-        lines.append("\n📈 *Метрики:*")
-        for m in eval_matches:
-            metric = m.get("metric", "N/A")
-            value  = m.get("value")
-            lines.append(f"   • {metric}: `{value}`")
+    matches = [m for m in payload.get("evalMatches") or [] if isinstance(m, dict)]
+    if matches:
+        lines.append("\n📈 *Metrics:*")
+        for m in matches:
+            lines.append(f"   • {_text(m.get('metric'), 'N/A')}: `{m.get('value')}`")
 
-    if rule_url and rule_url.startswith("http"):
+    if rule_url:
         lines.append(f"\n🔗 {rule_url}")
 
     return "\n".join(lines)
 
 
-def format_unknown_payload(payload: dict) -> str:
-    """
-    Fallback: невідомий формат — просто копіюємо весь payload у читабельному вигляді.
-    """
-    now_str = datetime.now().strftime("%d.%m.%Y %H:%M:%S")
-    lines = [
-        "❓ *GRAFANA ALERT (unknown format)*",
-        f"🕒 {now_str}",
-        "\n📦 Raw payload:\n```",
-    ]
-    try:
-        lines.append(json.dumps(payload, ensure_ascii=False, indent=2)[:3000])
-    except Exception:
-        lines.append(str(payload)[:3000])
-    lines.append("```")
-    return "\n".join(lines)
+def format_unknown_payload(payload: Any) -> str:
+    """Fallback for any other body: forward it as readable text, truncated."""
+    if isinstance(payload, str):
+        body = payload
+    else:
+        try:
+            body = json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+        except (TypeError, ValueError):
+            body = str(payload)
+    return "\n".join([
+        "❓ *GRAFANA ALERT (unrecognised format)*",
+        f"🕒 Received: {_utc_now()}",
+        "",
+        "```",
+        body[:MAX_RAW_CHARS],
+        "```",
+    ])
 
 
-def parse_and_format(payload) -> str:
-    """
-    Детектує формат payload і викликає відповідний форматтер.
-    Ніколи не кидає виняток — у гіршому разі повертає raw dump.
-    """
+def parse_and_format(payload: Any) -> str:
+    """Pick a formatter for the payload. Never raises: falls back to a raw dump."""
     if not isinstance(payload, dict):
-        return f"❓ *Grafana Alert*\n\nНеочікуваний тип даних: {type(payload).__name__}\n\n{str(payload)[:2000]}"
-
+        return format_unknown_payload(payload)
     try:
-        # Unified Alerting: є поле "alerts" (список) або "status" + "receiver"
-        if "alerts" in payload and isinstance(payload["alerts"], list):
+        if isinstance(payload.get("alerts"), list):
             return format_unified_alert(payload)
-
-        # Legacy: є "state" або "evalMatches"
         if "state" in payload or "evalMatches" in payload:
             return format_legacy_alert(payload)
-
-        # Має "status" і "title" — теж Unified-подібний
         if "status" in payload and "title" in payload:
             return format_unified_alert(payload)
-
-        # Невідомий формат — відправляємо як є
-        return format_unknown_payload(payload)
-
-    except Exception as exc:
-        log.error("Formatter crashed: %s\n%s", exc, traceback.format_exc())
-        return format_unknown_payload(payload)
+    except Exception:  # a malformed payload must still reach the recipient
+        log.exception("Formatter failed; forwarding the raw payload")
+    return format_unknown_payload(payload)
 
 
-# ─── ROUTES ──────────────────────────────────────────────────────────────────
-
-@app.route("/health", methods=["GET"])
-def health():
-    return jsonify({"status": "ok", "time": datetime.now().isoformat()})
-
-
-@app.route("/grafana-webhook", methods=["POST"])
-def grafana_webhook():
-    # ── Опціональна перевірка токена ─────────────────────────────────────────
-    if SECRET_TOKEN:
-        token = (
-            request.headers.get("X-Grafana-Token")
-            or request.headers.get("Authorization", "").removeprefix("Bearer ")
-            or request.args.get("token", "")
-        )
-        if token != SECRET_TOKEN:
-            log.warning("Unauthorized request. Token: '%s'", token)
-            return jsonify({"error": "Unauthorized"}), 401
-
-    # ── Парсинг тіла ─────────────────────────────────────────────────────────
-    payload = None
-    raw_body = request.get_data(as_text=True)
-
-    # Спочатку пробуємо JSON
-    try:
-        payload = request.get_json(force=True, silent=True)
-    except Exception:
-        pass
-
-    # Якщо JSON не вийшов — логуємо raw і ліпимо текстове повідомлення
-    if payload is None:
-        log.warning("Could not parse JSON. Raw body: %s", raw_body[:500])
-        payload = {"_raw": raw_body, "title": "Grafana Alert (raw body)"}
-
-    log.info("Alert received:\n%s", json.dumps(payload, ensure_ascii=False, default=str)[:600])
-
-    # ── Форматування ─────────────────────────────────────────────────────────
-    text = parse_and_format(payload)
-    log.info("Formatted message:\n%s", text)
-
-    # ── Надсилання в WhatsApp бот ─────────────────────────────────────────────
-    body = {"message": text}
-    if TARGET_PHONE:
-        body["phone"] = TARGET_PHONE
-
-    try:
-        resp = requests.post(WHATSAPP_BOT_URL, json=body, timeout=10)
-        resp.raise_for_status()
-        log.info("WhatsApp response: %s", resp.text[:200])
-        return jsonify({"status": "sent", "whatsapp_response": resp.json()})
-    except requests.RequestException as exc:
-        log.error("Failed to send to WhatsApp bot: %s", exc)
-        # Повертаємо 202 а не 500 — щоб Grafana не вважала webhook зламаним
-        return jsonify({"status": "queued", "warning": str(exc)}), 202
-
-
-# ─── TEST ENDPOINT ───────────────────────────────────────────────────────────
-
-@app.route("/test", methods=["GET", "POST"])
-def test_alert():
-    """Надсилає тестовий алерт через сам webhook."""
-    fake = {
+def build_test_payload() -> dict:
+    """A synthetic unified-alerting notification used by POST /test."""
+    return {
         "receiver": "whatsapp",
         "status": "firing",
-        "title": "[FIRING:1] Test Alert",
+        "title": "[FIRING:1] Test alert from the Grafana → WhatsApp bridge",
         "orgId": 1,
-        "alerts": [
-            {
-                "status": "firing",
-                "labels": {
-                    "alertname": "HighCPU",
-                    "severity":  "warning",
-                    "instance":  "server01:9100",
-                    "job":       "node_exporter",
-                },
-                "annotations": {
-                    "summary":     "CPU usage is critically high",
-                    "description": "CPU load > 90% for 5 minutes on server01",
-                },
-                "startsAt": datetime.utcnow().isoformat() + "Z",
-                "endsAt":   "0001-01-01T00:00:00Z",
-                "generatorURL": "http://localhost:3000/alerting",
-                "panelURL": "",
-            }
-        ],
-        "externalURL": "http://localhost:3000",
+        "alerts": [{
+            "status": "firing",
+            "labels": {"alertname": "BridgeTest", "severity": "info"},
+            "annotations": {"summary": "Test notification; no action needed"},
+            "startsAt": datetime.now(timezone.utc).isoformat(),
+            "endsAt": "0001-01-01T00:00:00Z",
+        }],
     }
 
-    params = {}
-    if SECRET_TOKEN:
-        params["token"] = SECRET_TOKEN
 
+# ─── HTTP APP ────────────────────────────────────────────────────────────────
+
+def create_app(settings: Settings | None = None, http: Any = None) -> Flask:
+    """Build the Flask app. `http` is anything with a requests-compatible post()."""
+    if settings is None:
+        _load_dotenv()
+        settings = Settings.from_env()
+    configure_logging(settings.log_file, settings.log_level)
+    http = http or requests
+    expected = settings.secret_token.encode()
+
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = MAX_REQUEST_BYTES
+
+    def authorized() -> bool:
+        presented = request.headers.get("X-Grafana-Token", "")
+        auth = request.headers.get("Authorization", "")
+        if not presented and auth[:7].lower() == "bearer ":
+            presented = auth[7:].strip()
+        return bool(presented) and hmac.compare_digest(presented.encode(), expected)
+
+    def unauthorized():
+        log.warning("Rejected %s %s from %s: missing or invalid token",
+                    request.method, request.path, request.remote_addr)
+        return jsonify(error="unauthorized"), 401
+
+    def deliver(text: str):
+        try:
+            resp = http.post(
+                settings.bot_url,
+                json={"message": text},
+                headers={"Authorization": f"Bearer {settings.bot_api_token}"},
+                timeout=settings.bot_timeout,
+            )
+        except requests.RequestException as exc:
+            log.error("WhatsApp bot unreachable at %s: %s", settings.bot_url, exc)
+            return jsonify(status="error", error="whatsapp bot unreachable"), 502
+
+        if not 200 <= resp.status_code < 300:
+            log.error("WhatsApp bot returned HTTP %s: %s", resp.status_code, resp.text[:200])
+            return jsonify(status="error",
+                           error=f"whatsapp bot returned HTTP {resp.status_code}"), 502
+
+        try:
+            bot_status = resp.json().get("status", "sent")
+        except (ValueError, AttributeError):
+            bot_status = "sent"
+        log.info("Handed over to the WhatsApp bot (status: %s)", bot_status)
+        return jsonify(status=bot_status), 200 if bot_status == "sent" else 202
+
+    @app.get("/health")
+    def health():
+        return jsonify(status="ok")
+
+    @app.post("/grafana-webhook")
+    def grafana_webhook():
+        if not authorized():
+            return unauthorized()
+
+        payload = request.get_json(force=True, silent=True)
+        if payload is None:
+            payload = request.get_data(as_text=True)
+            log.warning("Body is not JSON (%d bytes); forwarding it as text", len(payload))
+
+        if isinstance(payload, dict):
+            alerts = payload.get("alerts")
+            log.info("Alert received: title=%r status=%r alerts=%d",
+                     payload.get("title"), payload.get("status") or payload.get("state"),
+                     len(alerts) if isinstance(alerts, list) else 0)
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("Payload: %s", json.dumps(payload, ensure_ascii=False, default=str)[:2000])
+
+        return deliver(parse_and_format(payload))
+
+    @app.post("/test")
+    def send_test_alert():
+        if not authorized():
+            return unauthorized()
+        log.info("Sending a test alert")
+        return deliver(parse_and_format(build_test_payload()))
+
+    return app
+
+
+def _load_dotenv() -> None:
+    """Load ./.env for local runs. Variables already in the environment win."""
     try:
-        resp = requests.post(
-            "http://localhost:5000/grafana-webhook",
-            json=fake,
-            params=params,
-            timeout=10,
-        )
-        return jsonify({"test_payload": fake, "webhook_response": resp.json()}), resp.status_code
-    except Exception as exc:
-        return jsonify({"error": str(exc)}), 500
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    load_dotenv(os.path.join(os.getcwd(), ".env"), override=False)
+
+
+def main() -> None:
+    _load_dotenv()
+    try:
+        settings = Settings.from_env()
+    except ConfigError as exc:
+        configure_logging()
+        log.error("Configuration error: %s", exc)
+        raise SystemExit(2) from None
+
+    app = create_app(settings)
+    log.info("Webhook receiver: http://%s:%d/grafana-webhook (Flask development server)",
+             settings.host, settings.port)
+    log.info("Forwarding to:    %s", settings.bot_url)
+    if settings.host not in {"127.0.0.1", "::1", "localhost"}:
+        log.warning("Listening on %s: allow only Grafana to reach this port", settings.host)
+    app.run(host=settings.host, port=settings.port, debug=False)
 
 
 if __name__ == "__main__":
-    log.info("🚀 Starting Grafana→WhatsApp webhook bridge on :5000")
-    log.info("   Webhook URL  : http://0.0.0.0:5000/grafana-webhook")
-    log.info("   Health check : http://0.0.0.0:5000/health")
-    log.info("   Test alert   : http://0.0.0.0:5000/test")
-    log.info("   WhatsApp bot : %s", WHATSAPP_BOT_URL)
-    if not SECRET_TOKEN:
-        log.warning("   SECRET_TOKEN is empty — token check DISABLED")
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    main()

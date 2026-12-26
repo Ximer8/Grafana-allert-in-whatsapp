@@ -1,0 +1,15 @@
+{
+  "dashboardId": 1,
+  "evalMatches": [
+    { "value": 97.5, "metric": "lab-host-01 cpu", "tags": {} }
+  ],
+  "message": "CPU usage is above the threshold",
+  "orgId": 1,
+  "panelId": 2,
+  "ruleId": 1,
+  "ruleName": "CPU usage alert",
+  "ruleUrl": "http://grafana.lab.example:3000/d/lab-node/node?tab=alert&panelId=2&orgId=1",
+  "state": "alerting",
+  "tags": {},
+  "title": "[Alerting] CPU usage alert"
+}

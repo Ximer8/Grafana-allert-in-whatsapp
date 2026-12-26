@@ -1,0 +1,60 @@
+{
+  "receiver": "whatsapp",
+  "status": "firing",
+  "orgId": 1,
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "HighCPU",
+        "grafana_folder": "Lab",
+        "instance": "lab-host-01:9100",
+        "job": "node",
+        "severity": "warning"
+      },
+      "annotations": {
+        "summary": "CPU usage above 90 %",
+        "description": "CPU usage on lab-host-01 has been above 90 % for 5 minutes."
+      },
+      "startsAt": "2026-12-25T10:00:00.123456789Z",
+      "endsAt": "0001-01-01T00:00:00Z",
+      "generatorURL": "http://grafana.lab.example:3000/alerting/grafana/cpu-high/view?orgId=1",
+      "fingerprint": "c6eadffa33fcdf37",
+      "silenceURL": "http://grafana.lab.example:3000/alerting/silence/new?alertmanager=grafana&matcher=alertname%3DHighCPU&orgId=1",
+      "dashboardURL": "http://grafana.lab.example:3000/d/lab-node?orgId=1",
+      "panelURL": "http://grafana.lab.example:3000/d/lab-node?orgId=1&viewPanel=3",
+      "values": { "A": 93.4, "C": 1 }
+    },
+    {
+      "status": "resolved",
+      "labels": {
+        "alertname": "DiskSpaceLow",
+        "grafana_folder": "Lab",
+        "instance": "lab-host-02:9100",
+        "mountpoint": "/",
+        "severity": "critical"
+      },
+      "annotations": {
+        "summary": "Root filesystem below 10 % free"
+      },
+      "startsAt": "2026-12-25T08:00:00Z",
+      "endsAt": "2026-12-25T11:30:00+02:00",
+      "generatorURL": "http://grafana.lab.example:3000/alerting/grafana/disk-low/view?orgId=1",
+      "fingerprint": "8b1f2a3c4d5e6f70",
+      "silenceURL": "http://grafana.lab.example:3000/alerting/silence/new?alertmanager=grafana&matcher=alertname%3DDiskSpaceLow&orgId=1",
+      "dashboardURL": "",
+      "panelURL": "",
+      "values": { "A": 12.5 }
+    }
+  ],
+  "groupLabels": { "grafana_folder": "Lab" },
+  "commonLabels": { "grafana_folder": "Lab" },
+  "commonAnnotations": {},
+  "externalURL": "http://grafana.lab.example:3000/",
+  "version": "1",
+  "groupKey": "{}/{}:{grafana_folder=\"Lab\"}",
+  "truncatedAlerts": 0,
+  "title": "[FIRING:1, RESOLVED:1] (Lab)",
+  "state": "alerting",
+  "message": "**Firing**\n\nValue: A=93.4\nLabels:\n - alertname = HighCPU\n"
+}

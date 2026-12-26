@@ -1,0 +1,45 @@
+# Example unit, see README.md, "Deploy with systemd".
+# Install: sudo cp deploy/systemd/*.service /etc/systemd/system/ && sudo systemctl daemon-reload
+
+[Unit]
+Description=Grafana alert bridge: webhook receiver (Flask/gunicorn)
+Documentation=https://github.com/Ximer8/Grafana-allert-in-whatsapp
+After=network-online.target whatsapp-bot.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=grafana-wa
+Group=grafana-wa
+EnvironmentFile=/etc/grafana-whatsapp/env
+WorkingDirectory=/opt/grafana-whatsapp
+# Bind address and workers come from gunicorn.conf.py (FLASK_HOST / FLASK_PORT)
+ExecStart=/opt/grafana-whatsapp/.venv/bin/gunicorn
+Restart=on-failure
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
